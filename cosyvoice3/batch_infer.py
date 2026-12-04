@@ -9,6 +9,7 @@ import sys
 import traceback
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict
 
 SYSTEM_PREFIX = "You are a helpful assistant."
@@ -32,7 +33,7 @@ def format_cosyvoice3_instruct(instruct: str, system_prefix: str = SYSTEM_PREFIX
 
 
 def patch_torchaudio_io() -> None:
-    """Fall back to soundfile when torchaudio 2.9+ drops legacy backends or lacks torchcodec."""
+    """Fall back to soundfile when torchaudio 2.9+ drops legacy backends/info or lacks torchcodec."""
     import soundfile as sf
     import torch
     import torchaudio
@@ -52,6 +53,23 @@ def patch_torchaudio_io() -> None:
 
     compat_load._colab_patched = True  # type: ignore[attr-defined]
     torchaudio.load = compat_load
+
+    orig_info = getattr(torchaudio, "info", None)
+
+    def compat_info(uri: Any, *args: Any, **kwargs: Any):
+        if orig_info is not None:
+            try:
+                return orig_info(uri, *args, **kwargs)
+            except Exception:
+                pass
+        info = sf.info(str(uri))
+        return SimpleNamespace(
+            sample_rate=info.samplerate,
+            num_frames=info.frames,
+            num_channels=info.channels,
+        )
+
+    torchaudio.info = compat_info  # type: ignore[attr-defined]
 
 
 def save_wav(out_path: Path, speech_tensor: Any, sample_rate: int) -> None:
