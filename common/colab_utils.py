@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -66,8 +67,8 @@ def setup_workspace(project_name: str, drive_root: Path | None = None) -> Dict[s
     return dirs
 
 
-def ensure_symlink(target: Path, link_path: Path) -> None:
-    """Point link_path to target directory, replacing an empty dir if needed."""
+def ensure_symlink(target: Path, link_path: Path, overwrite: bool = False) -> None:
+    """Point link_path to target directory, replacing an empty dir (or any dir if overwrite=True)."""
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.is_symlink():
         if link_path.resolve() == target.resolve():
@@ -76,7 +77,10 @@ def ensure_symlink(target: Path, link_path: Path) -> None:
     elif link_path.exists() and not any(link_path.iterdir()):
         link_path.rmdir()
     elif link_path.exists():
-        raise FileExistsError(f"Non-empty path already exists at {link_path}")
+        if overwrite:
+            shutil.rmtree(link_path)
+        else:
+            raise FileExistsError(f"Non-empty path already exists at {link_path}")
 
     link_path.symlink_to(target, target_is_directory=True)
 

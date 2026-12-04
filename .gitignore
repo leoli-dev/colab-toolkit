@@ -21,16 +21,39 @@ gdrive_*.json
 *.key
 *.p12
 *.pfx
+*.age
+*.gpg
+*.asc
+*.keychain
+id_rsa*
+id_ed25519*
+.netrc
+_netrc
+cookies.txt
+*.cookies
+*api_key*
+*apikey*
+*password*
+*passwd*
+*private_key*
 .colab*
 .huggingface/
 .modelscope/
 
-# Local private configuration overrides
+# Local private configuration & folders
 *.local.json
 *.local.yaml
 *.local.yml
 *.local.toml
 config.local.*
+private/
+**/private/
+*.private.*
+local_drive/
+**/local_drive/
+logs/
+**/logs/
+*.log
 
 # ==============================================================================
 # Personal Audio, Video & Output Media (Prevent uploading voice samples / outputs)

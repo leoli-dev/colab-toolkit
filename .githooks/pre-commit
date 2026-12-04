@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+
+exec python3 scripts/check_public_safety.py --staged

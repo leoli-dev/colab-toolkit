@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -79,9 +80,12 @@ def main() -> None:
     sys.path.insert(0, str(repo_root))
     from common.colab_utils import unassign_runtime
 
-    output_dir = Path(config.get("output_dir", "./outputs"))
+    output_dir = Path(config.get("output_dir", "./outputs")).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     model_dir = config.get("model_dir", "pretrained_models/Fun-CosyVoice3-0.5B")
+
+    # Resolve relative paths like ./asset/zero_shot_prompt.wav against cosyvoice_dir
+    os.chdir(cosyvoice_dir)
 
     try:
         print(f"[Model] Loading {model_dir}...")
