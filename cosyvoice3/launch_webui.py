@@ -27,6 +27,12 @@ def main() -> None:
         raise FileNotFoundError(f"webui.py not found in {cosyvoice_dir}")
 
     enable_gradio_share()
+    repo_root = Path(__file__).resolve().parent.parent
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from cosyvoice3.batch_infer import patch_torchaudio_io
+
+    patch_torchaudio_io()
     sys.path.insert(0, str(cosyvoice_dir))
     sys.path.insert(0, str(cosyvoice_dir / "third_party" / "Matcha-TTS"))
 

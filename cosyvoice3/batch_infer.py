@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
@@ -30,7 +31,40 @@ def format_cosyvoice3_instruct(instruct: str, system_prefix: str = SYSTEM_PREFIX
     return f"{prefix}{PROMPT_DELIM}"
 
 
-def run_task(cosyvoice: Any, task: Dict[str, Any], output_dir: Path, torchaudio_mod: Any) -> list[Path]:
+def patch_torchaudio_io() -> None:
+    """Fall back to soundfile when torchaudio 2.9+ drops legacy backends or lacks torchcodec."""
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    if getattr(torchaudio.load, "_colab_patched", False):
+        return
+
+    orig_load = torchaudio.load
+
+    def compat_load(uri: Any, *args: Any, **kwargs: Any):
+        try:
+            return orig_load(uri, *args, **kwargs)
+        except Exception:
+            data, sr = sf.read(str(uri), dtype="float32", always_2d=True)
+            tensor = torch.from_numpy(data.T.copy())
+            return tensor, sr
+
+    compat_load._colab_patched = True  # type: ignore[attr-defined]
+    torchaudio.load = compat_load
+
+
+def save_wav(out_path: Path, speech_tensor: Any, sample_rate: int) -> None:
+    """Save a [channels, samples] torch tensor to WAV using soundfile."""
+    import soundfile as sf
+
+    audio = speech_tensor.detach().cpu().numpy()
+    if audio.ndim == 2:
+        audio = audio.T
+    sf.write(str(out_path), audio, sample_rate)
+
+
+def run_task(cosyvoice: Any, task: Dict[str, Any], output_dir: Path, torchaudio_mod: Any = None) -> list[Path]:
     """Execute one TTS task dict and save generated audio chunks to output_dir."""
     mode = task.get("mode", "zero_shot")
     name = task.get("name", f"tts_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
@@ -54,7 +88,7 @@ def run_task(cosyvoice: Any, task: Dict[str, Any], output_dir: Path, torchaudio_
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     for idx, chunk in enumerate(iterator):
         out_path = output_dir / f"{name}_{timestamp}_{idx}.wav"
-        torchaudio_mod.save(str(out_path), chunk["tts_speech"], cosyvoice.sample_rate)
+        save_wav(out_path, chunk["tts_speech"], cosyvoice.sample_rate)
         saved_files.append(out_path)
         print(f"[Saved] {out_path}")
     return saved_files
@@ -73,7 +107,6 @@ def main() -> None:
     sys.path.insert(0, str(cosyvoice_dir))
     sys.path.insert(0, str(cosyvoice_dir / "third_party" / "Matcha-TTS"))
 
-    import torchaudio
     from cosyvoice.cli.cosyvoice import AutoModel
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -87,14 +120,25 @@ def main() -> None:
     # Resolve relative paths like ./asset/zero_shot_prompt.wav against cosyvoice_dir
     os.chdir(cosyvoice_dir)
 
+    succeeded = False
     try:
+        patch_torchaudio_io()
         print(f"[Model] Loading {model_dir}...")
         cosyvoice = AutoModel(model_dir=model_dir)
         for task in config.get("tasks", []):
-            run_task(cosyvoice, task, output_dir, torchaudio)
+            run_task(cosyvoice, task, output_dir)
+        succeeded = True
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise
     finally:
         if config.get("auto_unassign", False):
-            unassign_runtime(delay_seconds=3)
+            if succeeded:
+                unassign_runtime(delay_seconds=3)
+            else:
+                print("[Cleanup] Task failed; keeping runtime alive so you can inspect the traceback.")
 
 
 if __name__ == "__main__":
