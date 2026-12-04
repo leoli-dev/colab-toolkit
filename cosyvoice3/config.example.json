@@ -1,0 +1,25 @@
+{
+  "model_dir": "pretrained_models/Fun-CosyVoice3-0.5B",
+  "output_dir": "/content/drive/MyDrive/ColabWorkspace/CosyVoice3/outputs",
+  "auto_unassign": true,
+  "tasks": [
+    {
+      "name": "demo_zero_shot",
+      "mode": "zero_shot",
+      "tts_text": "你好，这是运行在 Google Colab 云端 GPU 上的 CosyVoice 3 语音合成测试。",
+      "prompt_text": "希望你以后能够做的比我还好呦。",
+      "prompt_wav": "./asset/zero_shot_prompt.wav",
+      "instruct_text": "",
+      "stream": false
+    },
+    {
+      "name": "demo_instruct_cantonese",
+      "mode": "instruct2",
+      "tts_text": "今日天气几好，不如一齐出去饮茶啦。",
+      "prompt_text": "",
+      "prompt_wav": "./asset/zero_shot_prompt.wav",
+      "instruct_text": "请用广东话表达。",
+      "stream": false
+    }
+  ]
+}
