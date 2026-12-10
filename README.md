@@ -24,6 +24,8 @@ colab-toolkit/
     ├── batch_infer.py          # 命令行/批处理推理脚本（读 config.local.json 生成音频并存盘）
     ├── launch_webui.py         # WebUI 启动包装器（自动开启 Gradio share=True 公网临时链接）
     └── config.example.json     # 批处理任务配置模板（复制为 config.local.json 放 Drive 或本地使用）
+
+（另有 taleshelf/ 目录：TaleShelf 五模型统一 Google Drive 批处理运行器，见 taleshelf/README.md）
 ```
 
 ## 核心设计原则（省算力 + 数据持久化 + 隐私隔离）
