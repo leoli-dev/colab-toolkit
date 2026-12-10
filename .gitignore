@@ -143,3 +143,12 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# ==============================================================================
+# TaleShelf batch exchange area (never commit real batch data from local tests)
+# ==============================================================================
+batches/
+**/batches/
+*.done.json
+progress.json
+*.acked

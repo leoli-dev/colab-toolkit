@@ -24,6 +24,8 @@ colab-toolkit/
     ├── batch_infer.py          # 命令行/批处理推理脚本（读 config.local.json 生成音频并存盘）
     ├── launch_webui.py         # WebUI 启动包装器（自动开启 Gradio share=True 公网临时链接）
     └── config.example.json     # 批处理任务配置模板（复制为 config.local.json 放 Drive 或本地使用）
+
+（另有 taleshelf/ 目录：TaleShelf 五模型统一 Google Drive 批处理运行器，见 taleshelf/README.md）
 ```
 
 ## 核心设计原则（省算力 + 数据持久化 + 隐私隔离）
@@ -60,3 +62,15 @@ gh repo create colab-toolkit --public --source=. --remote=origin --push
 ```
 
 推送后无需给 Colab 授权 GitHub 私有仓库权限，直接点击顶部 **Open in Colab** 徽章（或通过 `文件 -> 打开笔记本 -> GitHub` 搜索 `leoli-dev/colab-toolkit`）即可打开并运行 `cosyvoice3/cosyvoice3_colab.ipynb`。
+
+## License
+
+本仓库**代码**以 [MIT License](LICENSE) 开源（Copyright (c) 2026 Leo Li (leoli-dev)）。
+
+**模型权重不在本仓分发**，且分别受各自上游 HuggingFace 仓库许可证约束（部分模型仅限研究/非商用用途），下载与商用前请逐一核对上游条款：
+
+- CosyVoice 3 — [`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512)
+- VoxCPM 2 — [`openbmb/VoxCPM2`](https://huggingface.co/openbmb/VoxCPM2)
+- IndexTTS 2.5 — [`IndexTeam/IndexTTS-2.5`](https://huggingface.co/IndexTeam/IndexTTS-2.5)
+- Qwen3-TTS — [`Qwen/Qwen3-TTS-12Hz-0.6B-Base`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base)
+- OmniVoice — [`k2-fsa/OmniVoice`](https://huggingface.co/k2-fsa/OmniVoice)
