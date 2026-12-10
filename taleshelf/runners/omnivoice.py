@@ -1,16 +1,29 @@
 """OmniVoice runner (``k2-fsa/OmniVoice``).
 
-k2-fsa publishes OmniVoice with sherpa-onnx style export plus a Transformers
-fallback. This wrapper prefers the Transformers API and raises a clear error
-when neither path is available; first real GPU verification happens in the
-external Colab acceptance run (COLAB-01 §4.2).
+Transformers-style wrapper for a model with ``requires_reference_voice=false``
+(TTS-17 §2): ``ref_wav`` may be ``None``, in which case no reference-audio
+arguments are passed at all (review M3). The sample rate is resolved from
+explicit attributes and never guessed (M5); discrete token outputs are
+rejected by ``tensor_to_floats()``. If the installed ``transformers`` does not
+ship the model class, ``load()`` raises with actionable instructions rather
+than degrading (review m6).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
-from .base import SynthesisResult, TtsModelRunner, ensure_hf_snapshot, tensor_to_floats
+from .base import (
+    SynthesisResult,
+    TtsModelRunner,
+    ensure_hf_snapshot,
+    release_gpu,
+    resolve_sample_rate,
+    to_waveform,
+    unwrap_audio,
+    validate_waveform,
+)
 
 
 class OmniVoiceRunner(TtsModelRunner):
@@ -20,7 +33,6 @@ class OmniVoiceRunner(TtsModelRunner):
     def __init__(self) -> None:
         self._model = None
         self._processor = None
-        self._sample_rate = 24000
 
     def load(self, cache_dir: Path) -> None:
         cache_dir = ensure_hf_snapshot(self.HF_REPO, Path(cache_dir))
@@ -33,7 +45,7 @@ class OmniVoiceRunner(TtsModelRunner):
         except ImportError as exc:
             raise RuntimeError(
                 "transformers without OmniVoiceForConditionalGeneration; install a transformers "
-                f"version shipping OmniVoice or a newer tokenizers ({exc})"
+                f"version shipping OmniVoice (pip install -U transformers): {exc}"
             ) from exc
 
         print(f"[OmniVoice] Loading weights from {cache_dir} ...")
@@ -44,25 +56,29 @@ class OmniVoiceRunner(TtsModelRunner):
         )
         if torch.cuda.is_available():
             self._model = self._model.to("cuda").eval()
-        self._sample_rate = int(getattr(self._model.config, "output_sample_rate", 24000))
+        # Explicit attribute or fail loudly — never default to a guessed rate.
+        resolve_sample_rate(self._model)
         print("[OmniVoice] Model ready.")
 
-    def synthesize(self, text: str, ref_wav: Path, ref_text: str, lang: str) -> SynthesisResult:
+    def synthesize(self, text: str, ref_wav: Optional[Path], ref_text: str, lang: str) -> SynthesisResult:
         if self._model is None:
             raise RuntimeError("OmniVoiceRunner.load() was not called")
         import torch  # noqa: PLC0415
 
-        inputs = self._processor(
-            text=text,
-            prompt_audio_path=str(ref_wav),
-            prompt_text=ref_text or "",
-            language=lang,
-            return_tensors="pt",
-        ).to(self._model.device)
+        kwargs = {"text": text, "language": lang, "return_tensors": "pt"}
+        if ref_wav is not None:  # reference voice is optional for this model (M3)
+            kwargs["prompt_audio_path"] = str(ref_wav)
+            kwargs["prompt_text"] = ref_text or ""
+        inputs = self._processor(**kwargs).to(self._model.device)
         with torch.inference_mode():
-            audio = self._model.generate(**inputs)
-        return SynthesisResult(samples=tensor_to_floats(audio), sample_rate=self._sample_rate)
+            output = self._model.generate(**inputs)
+
+        rate = resolve_sample_rate(unwrap_audio(output), extra=getattr(self._model, "config", None))
+        samples = to_waveform(unwrap_audio(output))
+        validate_waveform(samples, rate)
+        return SynthesisResult(samples=samples, sample_rate=rate)
 
     def unload(self) -> None:
         self._model = None
         self._processor = None
+        release_gpu()

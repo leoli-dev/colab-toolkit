@@ -5,21 +5,28 @@ Protocol: TaleShelf ``TTS-18`` v1 (see colab-toolkit plan COLAB-01).
 Pipeline
 --------
 1. Scan ``<workspace>/batches/*/READY.json`` (a batch is only visible to this
-   worker after the TaleShelf server finished uploading every file).
-2. Read ``manifest.json`` and reject anything whose ``protocol_version`` is
-   not ``1``.
-3. Skip jobs whose ``outbox/section_<job_id>.done.json`` (plus MP3) already
-   exists, so an interrupted Colab run resumes exactly at the next section.
-4. Group pending jobs by ``model_key``: every TTS model is loaded into GPU
-   memory once, all of its sections are synthesized, then the model is fully
-   unloaded (``unload()`` + ``gc.collect()`` + ``torch.cuda.empty_cache()``)
-   before the next model loads.
-5. Each section's chunks are synthesized, joined with a short natural silence
-   gap, encoded to MP3 with ``ffmpeg``, and written to ``outbox/`` atomically
-   (``.tmp_*`` file -> ``fsync`` -> ``rename`` for the MP3 first, then the
-   ``.done.json`` manifest).
+   worker after the TaleShelf server finished uploading every file), sorted by
+   ``created_at_ms``.
+2. Read every ``manifest.json`` and reject anything whose ``protocol_version``
+   is not exactly the integer ``1``.
+3. Collect all pending jobs **across all batches**, then group them
+   **globally by ``model_key``**: every model is loaded into GPU memory once
+   per run (even when several batches share it), all of its sections are
+   synthesized, then it is fully unloaded (``unload()`` + ``gc.collect()`` +
+   ``torch.cuda.empty_cache()``) before the next model loads.
+4. A job is skipped when its section was already delivered — ``outbox/``
+   carries ``section_<job_id>.done.json`` (produced by this worker, not yet
+   consumed) **or** ``section_<job_id>.acked`` (TTS-18 downloaded and stored
+   it, then deleted the MP3 + ``.done.json`` and wrote the ack marker). An
+   interrupted Colab run therefore resumes exactly at the next section without
+   re-synthesizing anything the server already consumed.
+5. Each section's chunks are synthesized, validated (sample-rate range,
+   NaN/Inf, peak amplitude, silence — review M5), joined with a short natural
+   silence gap, encoded to MP3 with ``ffmpeg``, and written to ``outbox/``
+   atomically (``.tmp_*`` file -> ``fsync`` -> ``rename`` for the MP3 first,
+   then the ``.done.json`` manifest).
 6. ``progress.json`` heartbeat is refreshed after every chunk and every
-   section.
+   section of every batch.
 7. When everything finished successfully (or no batch is pending and
    ``AUTO_SHUTDOWN`` is enabled) the Drive buffers are flushed and
    ``google.colab.runtime.unassign()`` releases the instance. On errors the
@@ -31,7 +38,6 @@ Pipeline
 from __future__ import annotations
 
 import array
-import gc
 import hashlib
 import json
 import math
@@ -40,9 +46,14 @@ import subprocess
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
+try:
+    from .runners.base import release_gpu, validate_waveform
+except ImportError:  # pragma: no cover - direct script usage
+    from runners.base import release_gpu, validate_waveform  # type: ignore[no-redef]
 
 # --- protocol constants (must stay aligned with TaleShelf TTS-18 v1) ---------
 
@@ -51,12 +62,23 @@ INTER_CHUNK_SILENCE_MS = 300
 EDGE_FADE_MS = 15
 DEFAULT_MP3_BITRATE = "192k"
 
+# Models with requires_reference_voice=false (TTS-17 §2): ref_sha256 may be
+# null/omitted and the runner receives ref_wav=None.
+MODELS_WITHOUT_REFERENCE = frozenset({"qwen3-tts", "omnivoice"})
+
+# Tolerated model_key spellings, normalized before grouping so one model is
+# never loaded twice or cached into two directories (review m4).
+MODEL_KEY_ALIASES = {"qwen3_tts": "qwen3-tts"}
+
 # Injectable hooks ------------------------------------------------------------
 
 RunnerFactory = Callable[[str], object]
 Mp3Encoder = Callable[[bytes, int, str], bytes]  # (pcm16_le_bytes, sample_rate, bitrate) -> mp3 bytes
 ShutdownHook = Callable[[], None]
 LogFn = Callable[[str], None]
+
+# One unit of pending work: (batch_dir, manifest, job).
+WorkItem = Tuple[Path, dict, dict]
 
 
 class ProtocolVersionError(RuntimeError):
@@ -84,6 +106,10 @@ class WorkerConfig:
     shutdown_delay_s: float = 3.0
 
 
+def normalize_model_key(model_key: str) -> str:
+    return MODEL_KEY_ALIASES.get(model_key, model_key)
+
+
 # --- small helpers -----------------------------------------------------------
 
 
@@ -92,37 +118,45 @@ def _now_ms() -> int:
 
 
 def _fsync_dir(directory: Path) -> None:
-    fd = os.open(str(directory), os.O_RDONLY)
+    """Best-effort directory fsync.
+
+    Google Drive FUSE / DriveFS commonly rejects ``fsync(2)`` on directory
+    descriptors with ``EINVAL``/``ENOTSUP`` (review M1), so any ``OSError``
+    is tolerated here. File-level ``fsync`` and ``os.replace`` — the parts
+    that actually provide atomicity — are never skipped.
+    """
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
     try:
         os.fsync(fd)
+    except OSError:
+        pass
     finally:
         os.close(fd)
 
 
 def atomic_write_bytes(dest: Path, data: bytes, tmp_name: Optional[str] = None) -> None:
-    """Write ``data`` to ``dest`` atomically via a ``.tmp_`` sibling + fsync + rename."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / (tmp_name or f".tmp_{dest.name}")
+    """Write ``data`` to ``dest`` atomically via a ``.tmp_`` sibling + fsync + rename.
+
+    The parent directory must already exist: if the TaleShelf server cancelled
+    and deleted the batch mid-run, the worker must not ``mkdir`` it back to
+    life (review m6).
+    """
+    parent = dest.parent
+    if not parent.is_dir():
+        raise FileNotFoundError(
+            f"refusing to write into missing directory {parent} "
+            "(batch may have been cancelled/deleted server-side; not recreating it)"
+        )
+    tmp = parent / (tmp_name or f".tmp_{dest.name}")
     with open(tmp, "wb") as handle:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, dest)
-    _fsync_dir(dest.parent)
-
-
-def release_gpu() -> None:
-    """Drop Python references and free cached CUDA memory (no-op off GPU)."""
-    gc.collect()
-    try:
-        import torch  # type: ignore[import-not-found]
-    except ImportError:
-        return
-    try:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # pragma: no cover - defensive
-        pass
+    _fsync_dir(parent)
 
 
 # --- audio assembly (numpy-free core; numpy fast path when available) --------
@@ -219,9 +253,10 @@ def load_manifest(batch_dir: Path) -> dict:
     if not isinstance(manifest, dict):
         raise ManifestError(f"manifest.json must be a JSON object in {batch_dir}")
     version = manifest.get("protocol_version")
-    if version != PROTOCOL_VERSION:
+    # `type(v) is int` also rejects JSON `true` (Python bool == 1, review m6).
+    if type(version) is not int or version != PROTOCOL_VERSION:
         raise ProtocolVersionError(
-            f"unsupported protocol_version {version!r} in {batch_dir} (worker supports {PROTOCOL_VERSION})"
+            f"unsupported protocol_version {version!r} in {batch_dir} (worker supports integer {PROTOCOL_VERSION})"
         )
     if not isinstance(manifest.get("jobs"), list):
         raise ManifestError(f"manifest.json in {batch_dir} has no 'jobs' array")
@@ -265,16 +300,32 @@ def mp3_path(batch_dir: Path, job_id: str) -> Path:
     return Path(batch_dir) / "outbox" / f"section_{job_id}.mp3"
 
 
+def acked_path(batch_dir: Path, job_id: str) -> Path:
+    """TTS-18 consumption marker: written after the server downloaded the
+    section, stored it, and deleted MP3 + ``.done.json`` (review M4)."""
+    return Path(batch_dir) / "outbox" / f"section_{job_id}.acked"
+
+
+def job_is_delivered(batch_dir: Path, job_id: str) -> bool:
+    """Skip condition: ``.done.json`` exists (unconsumed) OR ``.acked`` exists (consumed)."""
+    return done_path(batch_dir, job_id).is_file() or acked_path(batch_dir, job_id).is_file()
+
+
 def pending_jobs(manifest: dict, batch_dir: Path, log: LogFn = print) -> List[dict]:
-    """Jobs whose ``outbox/section_<job_id>.done.json`` + MP3 do not exist yet."""
+    """Jobs whose section was not delivered yet (see :func:`job_is_delivered`).
+
+    A stray MP3 without ``.done.json``/``.acked`` is NOT treated as delivered:
+    the section is re-synthesized and the MP3 overwritten.
+    """
     pending: List[dict] = []
     for job in manifest["jobs"]:
         job_id = job.get("job_id")
         if not job_id:
             log(f"[Scan] Batch {manifest.get('batch_id')}: job without 'job_id' skipped: {job}")
             continue
-        if done_path(batch_dir, job_id).is_file() and mp3_path(batch_dir, job_id).is_file():
-            log(f"[Scan] Job {job_id} already has a .done.json + MP3; skipping (resume support).")
+        if job_is_delivered(batch_dir, job_id):
+            state = "acked by TaleShelf" if acked_path(batch_dir, job_id).is_file() else "delivered (.done.json)"
+            log(f"[Scan] Job {job_id} already {state}; skipping (resume support).")
             continue
         pending.append(job)
     return pending
@@ -316,40 +367,54 @@ def synthesize_job(
     mp3_encoder: Mp3Encoder,
     on_chunk_done: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
-    """Synthesize one section, encode MP3, atomically write outbox, return done payload."""
+    """Synthesize one section, encode MP3, atomically write outbox, return done payload.
+
+    Every chunk passes :func:`taleshelf.runners.base.validate_waveform` before
+    encoding; a violation raises before any ``.done.json`` is written (M5).
+    """
     batch_dir = Path(batch_dir)
     job_id = job["job_id"]
+    model_key = normalize_model_key(job.get("model_key") or "")
     chunks = sorted(job.get("chunks") or [], key=lambda c: c.get("index", 0))
     if not chunks:
         raise ManifestError(f"job {job_id}: 'chunks' is empty")
 
     ref_sha = job.get("ref_sha256")
-    ref_entry = (manifest.get("reference_voices") or {}).get(ref_sha) if ref_sha else None
-    if ref_entry is None:
-        raise ManifestError(f"job {job_id}: ref_sha256 {ref_sha!r} not found in manifest reference_voices")
-    ref_wav = batch_dir / ref_entry["rel_path"]
-    if not ref_wav.is_file():
-        raise FileNotFoundError(f"job {job_id}: reference WAV missing on Drive: {ref_wav}")
-    ref_text = ref_entry.get("transcript", "") or ""
-    language = job.get("language") or ref_entry.get("language") or "zh"
+    ref_entry: Optional[dict] = None
+    if ref_sha:
+        ref_entry = (manifest.get("reference_voices") or {}).get(ref_sha)
+        if ref_entry is None:
+            raise ManifestError(f"job {job_id}: ref_sha256 {ref_sha!r} not found in manifest reference_voices")
+        ref_wav: Optional[Path] = batch_dir / ref_entry["rel_path"]
+        if not ref_wav.is_file():
+            raise FileNotFoundError(f"job {job_id}: reference WAV missing on Drive: {ref_wav}")
+        ref_text = ref_entry.get("transcript", "") or ""
+    else:
+        if model_key not in MODELS_WITHOUT_REFERENCE:
+            raise ManifestError(
+                f"job {job_id}: model '{model_key}' requires a reference voice "
+                "(requires_reference_voice=true) but ref_sha256 is missing/empty"
+            )
+        ref_wav = None
+        ref_text = ""
+    language = job.get("language") or (ref_entry or {}).get("language") or "zh"
 
     chunk_audios: List[array.array] = []
     sample_rate: Optional[int] = None
     for index, chunk in enumerate(chunks, start=1):
         text = chunk.get("text", "")
         result = runner.synthesize(text, ref_wav, ref_text, language)
-        chunk_rate = int(getattr(result, "sample_rate", 0) or 0)
-        if chunk_rate <= 0:
-            raise RuntimeError(f"job {job_id} chunk {index}: runner returned invalid sample_rate")
+        audio = _to_f32(getattr(result, "samples", result))
+        if not len(audio):
+            raise RuntimeError(f"job {job_id} chunk {index}: runner returned empty audio")
+        # Hard guards: sample-rate range, NaN/Inf, peak amplitude, silence.
+        chunk_rate = validate_waveform(audio, getattr(result, "sample_rate", None))
         if sample_rate is None:
             sample_rate = chunk_rate
         elif chunk_rate != sample_rate:
             raise RuntimeError(
                 f"job {job_id}: sample rate changed mid-section ({sample_rate} -> {chunk_rate})"
             )
-        audio = _to_f32(getattr(result, "samples", result))
-        if not len(audio):
-            raise RuntimeError(f"job {job_id} chunk {index}: runner returned empty audio")
         _fade_edges(audio, sample_rate)
         chunk_audios.append(audio)
         if on_chunk_done is not None:
@@ -370,8 +435,10 @@ def synthesize_job(
         raise RuntimeError(f"job {job_id}: encoder produced empty MP3")
 
     # chunk_durations_ms includes the trailing inter-chunk silence for every
-    # chunk except the last, so sum(chunk_durations_ms) ~= duration_ms and the
-    # TaleShelf server can build an exact chunk timeline.
+    # chunk except the last, so sum(chunk_durations_ms) ~= duration_ms (per-chunk
+    # rounding can differ by ±1-2 ms) and the TaleShelf server can build an
+    # approximate chunk timeline. duration_ms is the PCM sample duration, not
+    # the ffprobe duration (libmp3lame adds encoder padding frames).
     chunk_durations_ms = []
     last = len(chunk_audios) - 1
     for position, audio in enumerate(chunk_audios):
@@ -398,7 +465,7 @@ def synthesize_job(
     return done_payload
 
 
-# --- batch / model scheduling -------------------------------------------------
+# --- global scheduling ---------------------------------------------------------
 
 
 def default_runner_factory(model_key: str):
@@ -410,94 +477,155 @@ def default_runner_factory(model_key: str):
     return build_runner(model_key)
 
 
-def process_batch(
-    batch_dir: Path,
-    manifest: dict,
+def run_all_batches(
+    batches: List[Tuple[Path, Optional[dict], Optional[str]]],
     cfg: WorkerConfig,
     runner_factory: RunnerFactory,
     mp3_encoder: Mp3Encoder,
     log: LogFn = print,
 ) -> dict:
-    """Run all pending jobs of one batch, grouped by ``model_key``."""
-    batch_dir = Path(batch_dir)
-    batch_id = manifest.get("batch_id", batch_dir.name)
-    write_progress(batch_dir, "running")
+    """Process all READY batches with **global** model_key grouping.
 
-    jobs = pending_jobs(manifest, batch_dir, log)
-    if not jobs:
-        log(f"[Batch {batch_id}] Nothing pending; all sections already delivered.")
-        write_progress(batch_dir, "completed")
-        return {"batch_id": batch_id, "completed": [], "failed": [], "models_loaded": []}
+    Collects every pending job of every valid batch first, then loads each
+    model exactly once for the whole run — even when several batches share a
+    model — and unloads it after its last section (coordinator addendum 1).
+    """
+    result: dict = {
+        "batches_processed": 0,
+        "completed": [],
+        "failed": [],
+        "failed_items": [],
+        "models_loaded": [],
+        "batch_errors": [],
+    }
 
-    groups: Dict[str, List[dict]] = {}
-    for job in jobs:
-        model_key = job.get("model_key") or ""
-        groups.setdefault(model_key, []).append(job)
-
-    completed: List[str] = []
-    failed: List[dict] = []
-    models_loaded: List[str] = []
-
-    for model_key, model_jobs in groups.items():
-        log(f"[Batch {batch_id}] Model '{model_key}': {len(model_jobs)} section(s) pending.")
-        try:
-            runner = runner_factory(model_key)
-            runner.load(Path(cfg.models_cache_dir) / model_key)
-        except Exception as exc:
-            log(f"[Batch {batch_id}] FATAL for model '{model_key}': {exc}")
-            traceback.print_exc()
-            for job in model_jobs:
-                failed.append({"job_id": job.get("job_id"), "model_key": model_key, "error": f"model load failed: {exc}"})
+    work: List[WorkItem] = []
+    batches_with_work: List[Path] = []
+    for batch_dir, manifest, scan_error in batches:
+        if manifest is None:
+            result["batch_errors"].append({"batch_dir": str(batch_dir), "error": scan_error})
             continue
-        models_loaded.append(model_key)
-        write_progress(batch_dir, "running", active_model=model_key)
-
-        for job in model_jobs:
-            job_id = job.get("job_id", "<unknown>")
-            chunk_total = len(job.get("chunks") or [])
-            try:
-                write_progress(
-                    batch_dir,
-                    "running",
-                    active_model=model_key,
-                    current_job_id=job_id,
-                    chunk_done=0,
-                    chunk_total=chunk_total,
-                )
-
-                def _heartbeat(done_index: int, total: int, _job_id=job_id, _model=model_key) -> None:
-                    write_progress(
-                        batch_dir,
-                        "running",
-                        active_model=_model,
-                        current_job_id=_job_id,
-                        chunk_done=done_index,
-                        chunk_total=total,
-                    )
-
-                payload = synthesize_job(runner, job, manifest, batch_dir, cfg, mp3_encoder, _heartbeat)
-                completed.append(job_id)
-                log(
-                    f"[Batch {batch_id}] Section {job_id} delivered "
-                    f"({payload['duration_ms']} ms, {payload['byte_size']} bytes)."
-                )
-            except Exception as exc:
-                log(f"[Batch {batch_id}] Section {job_id} FAILED: {exc}")
-                traceback.print_exc()
-                failed.append({"job_id": job_id, "model_key": model_key, "error": str(exc)})
-            finally:
-                release_gpu()
-
+        batch_id = manifest.get("batch_id", batch_dir.name)
         try:
-            runner.unload()
+            write_progress(batch_dir, "running")
+            jobs = pending_jobs(manifest, batch_dir, log)
         except Exception as exc:
-            log(f"[Batch {batch_id}] unload() for '{model_key}' raised: {exc}")
-        release_gpu()
-        log(f"[Batch {batch_id}] Model '{model_key}' unloaded; GPU memory released.")
+            log(f"[Worker] Batch '{batch_id}' unreadable/cancelled: {exc}")
+            try:
+                # Never leave progress.json stuck at "running" (review m6).
+                write_progress(batch_dir, "failed")
+            except Exception:
+                pass
+            result["batch_errors"].append({"batch_dir": str(batch_dir), "error": str(exc)})
+            continue
+        result["batches_processed"] += 1
+        if not jobs:
+            log(f"[Batch {batch_id}] Nothing pending; all sections already delivered.")
+            write_progress(batch_dir, "completed")
+            continue
+        batches_with_work.append(batch_dir)
+        for job in jobs:
+            job = dict(job)
+            job["model_key"] = normalize_model_key(job.get("model_key") or "")
+            work.append((batch_dir, manifest, job))
 
-    status = "failed" if failed else "completed"
-    write_progress(batch_dir, status)
-    return {"batch_id": batch_id, "completed": completed, "failed": failed, "models_loaded": models_loaded}
+    groups: Dict[str, List[WorkItem]] = {}
+    for item in work:
+        groups.setdefault(item[2]["model_key"], []).append(item)
+
+    try:
+        for model_key, items in groups.items():
+            _run_model_group(model_key, items, cfg, runner_factory, mp3_encoder, log, result)
+    except BaseException:
+        # Any unexpected escape must not leave progress.json stuck at
+        # "running" (review m6): mark every working batch failed, then re-raise.
+        for batch_dir in batches_with_work:
+            try:
+                write_progress(batch_dir, "failed")
+            except Exception:
+                pass
+        raise
+
+    # Final per-batch status.
+    failed_batches = {batch_dir for batch_dir, _item in result["failed_items"]}
+    for batch_dir in batches_with_work:
+        status = "failed" if batch_dir in failed_batches else "completed"
+        try:
+            write_progress(batch_dir, status)
+        except Exception as exc:
+            log(f"[Worker] Could not finalize progress for {batch_dir}: {exc}")
+    return result
+
+
+def _run_model_group(
+    model_key: str,
+    items: List[WorkItem],
+    cfg: WorkerConfig,
+    runner_factory: RunnerFactory,
+    mp3_encoder: Mp3Encoder,
+    log: LogFn,
+    result: dict,
+) -> None:
+    """Load one model once, synthesize all its sections across batches, unload."""
+    log(f"[Worker] Model '{model_key}': {len(items)} section(s) pending across batches.")
+    try:
+        runner = runner_factory(model_key)
+        runner.load(Path(cfg.models_cache_dir) / model_key)
+    except Exception as exc:
+        log(f"[Worker] FATAL for model '{model_key}': {exc}")
+        traceback.print_exc()
+        release_gpu()  # free any partially allocated VRAM before the next model (review m4)
+        for batch_dir, _manifest, job in items:
+            item = {"job_id": job.get("job_id"), "model_key": model_key, "error": f"model load failed: {exc}"}
+            result["failed"].append(item)
+            result["failed_items"].append((batch_dir, item))
+        return
+    result["models_loaded"].append(model_key)
+
+    for batch_dir, _manifest, job in items:
+        job_id = job.get("job_id", "<unknown>")
+        chunk_total = len(job.get("chunks") or [])
+        try:
+            write_progress(
+                batch_dir,
+                "running",
+                active_model=model_key,
+                current_job_id=job_id,
+                chunk_done=0,
+                chunk_total=chunk_total,
+            )
+
+            def _heartbeat(done_index: int, total: int, _job_id=job_id, _model=model_key, _batch=batch_dir) -> None:
+                write_progress(
+                    _batch,
+                    "running",
+                    active_model=_model,
+                    current_job_id=_job_id,
+                    chunk_done=done_index,
+                    chunk_total=total,
+                )
+
+            payload = synthesize_job(runner, job, _manifest, batch_dir, cfg, mp3_encoder, _heartbeat)
+            result["completed"].append(job_id)
+            log(
+                f"[Worker] Section {job_id} ({model_key}) delivered "
+                f"({payload['duration_ms']} ms, {payload['byte_size']} bytes)."
+            )
+        except Exception as exc:
+            log(f"[Worker] Section {job_id} FAILED: {exc}")
+            traceback.print_exc()
+            item = {"job_id": job_id, "model_key": model_key, "error": str(exc)}
+            result["failed"].append(item)
+            result["failed_items"].append((batch_dir, item))
+        finally:
+            release_gpu()
+
+    try:
+        runner.unload()
+    except Exception as exc:
+        log(f"[Worker] unload() for '{model_key}' raised: {exc}")
+    release_gpu()
+    log(f"[Worker] Model '{model_key}' unloaded; GPU memory released.")
 
 
 # --- shutdown / auto-destroy ---------------------------------------------------
@@ -578,24 +706,12 @@ def run_worker(
         if not batches:
             log("[Worker] No READY batch found under "
                 f"{cfg.batches_dir}; waiting for TaleShelf to publish one.")
-        for batch_dir, manifest, scan_error in batches:
-            if manifest is None:
-                summary["batch_errors"].append({"batch_dir": str(batch_dir), "error": scan_error})
-                continue
-            log(f"[Worker] Processing batch '{manifest.get('batch_id', batch_dir.name)}' at {batch_dir}")
-            try:
-                result = process_batch(batch_dir, manifest, cfg, factory, encoder, log)
-            except Exception as exc:  # batch-level fatal (progress write, drive loss, ...)
-                log(f"[Worker] Batch '{batch_dir.name}' hit a fatal error: {exc}")
-                traceback.print_exc()
-                summary["batch_errors"].append({"batch_dir": str(batch_dir), "error": str(exc)})
-                continue
-            summary["batches_processed"] += 1
-            summary["jobs_completed"] += len(result["completed"])
-            summary["jobs_failed"].extend(result["failed"])
-            for model_key in result["models_loaded"]:
-                if model_key not in summary["models_loaded"]:
-                    summary["models_loaded"].append(model_key)
+        result = run_all_batches(batches, cfg, factory, encoder, log)
+        summary["batches_processed"] = result["batches_processed"]
+        summary["jobs_completed"] = len(result["completed"])
+        summary["jobs_failed"] = result["failed"]
+        summary["models_loaded"] = result["models_loaded"]
+        summary["batch_errors"] = result["batch_errors"]
     except Exception as exc:
         summary["fatal_error"] = str(exc)
         log(f"[Worker] FATAL: {exc}")

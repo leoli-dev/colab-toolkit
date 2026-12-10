@@ -1,15 +1,27 @@
 """VoxCPM 2 runner (``openbmb/VoxCPM2``).
 
 Ultimate voice cloning with ``reference_audio`` + ``transcript``. Follows the
-public VoxCPM ``VoxCPM.from_pretrained(...).generate(...)`` API; first real
-GPU verification happens in the external Colab acceptance run (COLAB-01 §4.2).
+public VoxCPM ``VoxCPM.from_pretrained(...).generate(...)`` API. The sample
+rate is resolved from explicit model attributes and **never guessed** (review
+M5): a missing attribute raises instead of silently changing pitch/speed.
+First real GPU verification happens in the external Colab acceptance run.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
-from .base import SynthesisResult, TtsModelRunner, ensure_hf_snapshot
+from .base import (
+    SynthesisResult,
+    TtsModelRunner,
+    ensure_hf_snapshot,
+    pip_install,
+    release_gpu,
+    resolve_sample_rate,
+    to_waveform,
+    validate_waveform,
+)
 
 
 class VoxCpm2Runner(TtsModelRunner):
@@ -24,8 +36,6 @@ class VoxCpm2Runner(TtsModelRunner):
     def _install_once(self) -> None:
         if self._env_ready:
             return
-        from .base import pip_install
-
         pip_install(list(self.PIP_SPECS))
         self._env_ready = True
 
@@ -39,16 +49,21 @@ class VoxCpm2Runner(TtsModelRunner):
         self._model = VoxCPM.from_pretrained(str(cache_dir))
         print("[VoxCPM2] Model ready.")
 
-    def synthesize(self, text: str, ref_wav: Path, ref_text: str, lang: str) -> SynthesisResult:
+    def synthesize(self, text: str, ref_wav: Optional[Path], ref_text: str, lang: str) -> SynthesisResult:
         if self._model is None:
             raise RuntimeError("VoxCpm2Runner.load() was not called")
+        if ref_wav is None:
+            raise RuntimeError("voxcpm2 requires a reference voice (requires_reference_voice=true)")
         audio = self._model.generate(
             target_text=text,
             prompt_wav_path=str(ref_wav),
             prompt_text=ref_text or "",
         )
-        sample_rate = int(getattr(self._model, "tts_sample_rate", None) or 16000)
-        return SynthesisResult(samples=audio, sample_rate=sample_rate)
+        samples = to_waveform(audio)
+        rate = resolve_sample_rate(self._model)
+        validate_waveform(samples, rate)
+        return SynthesisResult(samples=samples, sample_rate=rate)
 
     def unload(self) -> None:
         self._model = None
+        release_gpu()

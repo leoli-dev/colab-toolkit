@@ -1,16 +1,30 @@
 """Qwen3-TTS runner (``Qwen/Qwen3-TTS-12Hz-0.6B-Base``, canonical key ``qwen3-tts``).
 
-Transformers-style wrapper: weights are cached on Drive, then generated with
-the Qwen3-TTS processor/model API. First real GPU verification happens in the
-external Colab acceptance run (COLAB-01 §4.2); the wrapper raises a clear
-error if the upstream API surface differs from what is implemented here.
+Transformers-style wrapper for a model with ``requires_reference_voice=false``
+(TTS-17 §2): ``ref_wav`` may be ``None``, in which case no reference-audio
+arguments are passed at all (review M3). Weights are cached on Drive; the
+sample rate is resolved from explicit attributes and never guessed (M5);
+discrete token outputs are rejected by ``tensor_to_floats()`` instead of being
+silently clipped into noise. If the installed ``transformers`` does not ship
+the model class, ``load()`` raises with actionable instructions rather than
+degrading (review m6).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
-from .base import SynthesisResult, TtsModelRunner, ensure_hf_snapshot, tensor_to_floats
+from .base import (
+    SynthesisResult,
+    TtsModelRunner,
+    ensure_hf_snapshot,
+    release_gpu,
+    resolve_sample_rate,
+    to_waveform,
+    unwrap_audio,
+    validate_waveform,
+)
 
 
 class Qwen3TtsRunner(TtsModelRunner):
@@ -20,7 +34,6 @@ class Qwen3TtsRunner(TtsModelRunner):
     def __init__(self) -> None:
         self._model = None
         self._processor = None
-        self._sample_rate = 24000
 
     def load(self, cache_dir: Path) -> None:
         cache_dir = ensure_hf_snapshot(self.HF_REPO, Path(cache_dir))
@@ -32,8 +45,8 @@ class Qwen3TtsRunner(TtsModelRunner):
             from transformers import Qwen3TTSForConditionalGeneration as TTS_CLASS  # noqa: PLC0415
         except ImportError as exc:
             raise RuntimeError(
-                "transformers without Qwen3TTSForConditionalGeneration; upgrade transformers "
-                f"to a version shipping Qwen3-TTS ({exc})"
+                "transformers without Qwen3TTSForConditionalGeneration; install a transformers "
+                f"version shipping Qwen3-TTS (pip install -U transformers): {exc}"
             ) from exc
 
         print(f"[Qwen3-TTS] Loading weights from {cache_dir} ...")
@@ -44,27 +57,29 @@ class Qwen3TtsRunner(TtsModelRunner):
         )
         if torch.cuda.is_available():
             self._model = self._model.to("cuda").eval()
-        self._sample_rate = int(getattr(self._model.config, "output_sample_rate", 24000))
+        # Explicit attribute or fail loudly — never default to a guessed rate.
+        resolve_sample_rate(self._model)
         print("[Qwen3-TTS] Model ready.")
 
-    def synthesize(self, text: str, ref_wav: Path, ref_text: str, lang: str) -> SynthesisResult:
+    def synthesize(self, text: str, ref_wav: Optional[Path], ref_text: str, lang: str) -> SynthesisResult:
         if self._model is None:
             raise RuntimeError("Qwen3TtsRunner.load() was not called")
         import torch  # noqa: PLC0415
 
-        inputs = self._processor(
-            text=text,
-            reference_audio_path=str(ref_wav),
-            reference_text=ref_text or "",
-            language=lang,
-            return_tensors="pt",
-        ).to(self._model.device)
+        kwargs = {"text": text, "language": lang, "return_tensors": "pt"}
+        if ref_wav is not None:  # reference voice is optional for this model (M3)
+            kwargs["reference_audio_path"] = str(ref_wav)
+            kwargs["reference_text"] = ref_text or ""
+        inputs = self._processor(**kwargs).to(self._model.device)
         with torch.inference_mode():
-            audio = self._model.generate(**inputs)
-        if hasattr(audio, "sample_rate") and audio.sample_rate:
-            self._sample_rate = int(audio.sample_rate)
-        return SynthesisResult(samples=tensor_to_floats(audio), sample_rate=self._sample_rate)
+            output = self._model.generate(**inputs)
+
+        rate = resolve_sample_rate(unwrap_audio(output), extra=getattr(self._model, "config", None))
+        samples = to_waveform(unwrap_audio(output))
+        validate_waveform(samples, rate)
+        return SynthesisResult(samples=samples, sample_rate=rate)
 
     def unload(self) -> None:
         self._model = None
         self._processor = None
+        release_gpu()
